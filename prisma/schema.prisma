@@ -1,0 +1,124 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+// ─── Service Types ─────────────────────────────────────────────
+// Stores "Service 1", "Service 2", "Service 3"
+// Simple lookup table — leads and rules reference this
+model ServiceType {
+  id             Int             @id @default(autoincrement())
+  name           String          @unique
+  leads          Lead[]
+  mandatoryRules MandatoryRule[]
+  roundRobinState RoundRobinState[]
+}
+
+// ─── Providers ─────────────────────────────────────────────────
+// The 8 providers. Each has a monthly quota of 10.
+// usedQuota is incremented each time a lead is assigned.
+// We reset usedQuota to 0 when a webhook arrives (quota reset).
+model Provider {
+  id           Int             @id @default(autoincrement())
+  name         String          @unique
+  monthlyQuota Int             @default(10)
+  usedQuota    Int             @default(0)
+  assignments  Assignment[]
+  mandatoryRules MandatoryRule[]
+}
+
+// ─── Leads ─────────────────────────────────────────────────────
+// Every customer enquiry is stored here.
+//
+// KEY DESIGN DECISION:
+// @@unique([phone, serviceTypeId]) — this is the duplicate prevention.
+// If the same phone number submits the same service again,
+// PostgreSQL throws a unique constraint violation.
+// This works even under simultaneous requests — the DB enforces it.
+model Lead {
+  id            Int          @id @default(autoincrement())
+  name          String
+  phone         String
+  city          String
+  description   String
+  serviceTypeId Int
+  createdAt     DateTime     @default(now())
+  serviceType   ServiceType  @relation(fields: [serviceTypeId], references: [id])
+  assignments   Assignment[]
+
+  @@unique([phone, serviceTypeId])
+  @@index([serviceTypeId])
+}
+
+// ─── Assignments ───────────────────────────────────────────────
+// The join table between Lead and Provider.
+// Records which provider received which lead.
+//
+// KEY DESIGN DECISION:
+// @@unique([leadId, providerId]) — same provider cannot receive
+// the same lead twice, enforced at DB level.
+model Assignment {
+  id         Int      @id @default(autoincrement())
+  leadId     Int
+  providerId Int
+  assignedAt DateTime @default(now())
+  lead       Lead     @relation(fields: [leadId], references: [id])
+  provider   Provider @relation(fields: [providerId], references: [id])
+
+  @@unique([leadId, providerId])
+  @@index([leadId])
+  @@index([providerId])
+}
+
+// ─── Mandatory Rules ───────────────────────────────────────────
+// Stores the business rules:
+//   Service 1 → Provider 1 always
+//   Service 2 → Provider 5 always
+//   Service 3 → Provider 1 AND Provider 4 always
+//
+// We seed this table once. The allocation engine reads it at runtime.
+model MandatoryRule {
+  id            Int         @id @default(autoincrement())
+  serviceTypeId Int
+  providerId    Int
+  serviceType   ServiceType @relation(fields: [serviceTypeId], references: [id])
+  provider      Provider    @relation(fields: [providerId], references: [id])
+
+  @@unique([serviceTypeId, providerId])
+}
+
+// ─── Round Robin State ─────────────────────────────────────────
+// Persists the round-robin pointer for each service pool.
+// currentIndex tells us whose turn it is in the pool array.
+//
+// KEY DESIGN DECISION:
+// This lives in the DB, not in memory.
+// If the server restarts, we don't lose our place in the rotation.
+//
+// We use SELECT FOR UPDATE on this row to prevent race conditions.
+// That lock forces simultaneous requests to queue up one at a time.
+model RoundRobinState {
+  id            Int         @id @default(autoincrement())
+  serviceTypeId Int         @unique
+  currentIndex  Int         @default(0)
+  serviceType   ServiceType @relation(fields: [serviceTypeId], references: [id])
+}
+
+// ─── Webhook Events ────────────────────────────────────────────
+// Stores every incoming webhook by its unique eventId.
+//
+// KEY DESIGN DECISION:
+// eventId is @unique — if a payment gateway retries the same webhook,
+// the second INSERT fails with a unique constraint violation.
+// We catch that error and return 200 OK without reprocessing.
+// This is idempotency.
+model WebhookEvent {
+  id          Int      @id @default(autoincrement())
+  eventId     String   @unique
+  type        String
+  processedAt DateTime @default(now())
+}
